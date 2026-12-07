@@ -35,7 +35,7 @@ HEADLESS = os.getenv("HEADLESS", "true").lower() != "false"
 DB_PATH = os.getenv("DB_PATH") or str(HERE / "seen_jobs.db")
 DEFAULT_MODE = os.getenv("DEFAULT_MODE", "both")  # remote | hybrid | both | any; пока не задано /mode
 AUTOSTART = os.getenv("AUTOSTART", "true").lower() != "false"  # искать сразу после запуска, без /go
-AI_PROVIDER = os.getenv("AI_PROVIDER", "gemini").lower()  # gemini | deepseek; нужен только если регулярки ничего не нашли
+AI_PROVIDER = os.getenv("AI_PROVIDER", "gemini").lower()  # gemini | deepseek; пишет посты для уже отобранных вакансий
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 AI_POSTS = os.getenv("AI_POSTS", "true").lower() != "false"  # с ключом модели присылать посты «#vacancy …»
@@ -199,8 +199,6 @@ def enrich(page, job):
         if name:
             job["contacts"]["recruiter"] = (name, link.get_attribute("href").split("?")[0] if link else "")
 
-    if AI_ENABLED and job["text"] and not has_email_or_phone(job):
-        job["contacts"].update(ai_contacts(job["text"]))
     return job
 
 
@@ -223,24 +221,6 @@ def ask_llm(prompt):
         timeout=60)
     r.raise_for_status()
     return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-
-
-def ai_contacts(text):
-    """LLM ищет email/телефон в тексте вакансии. Берём только то, что буквально есть в тексте, без выдумок."""
-    prompt = ("Найди в тексте вакансии контакты для отклика: email и телефоны. Верни JSON "
-              '{"emails": [], "phones": []}. Включай только значения, которые буквально есть в тексте. '
-              "Если контактов нет, верни пустые списки.\n\nТЕКСТ:\n" + text[:6000])
-    try:
-        data = json.loads(ask_llm(prompt))
-    except Exception as e:
-        log.warning("%s не ответил: %s", AI_PROVIDER, e)
-        return {}
-    low = text.lower()
-    digits = re.sub(r"\D", "", text)
-    emails = [e for e in data.get("emails", []) if isinstance(e, str) and e.lower() in low]
-    phones = [p for p in data.get("phones", []) if isinstance(p, str) and re.sub(r"\D", "", p)[-7:] in digits]
-    found = {"emails": uniq(emails), "phones": uniq(phones)}
-    return {k: v for k, v in found.items() if v}
 
 
 def has_email_or_phone(job):
@@ -343,7 +323,7 @@ def ai_post(job):
         '"focus": a few words like "focus on Germany" if the role targets a specific market, otherwise "". '
         '"intro": 2-3 sentences about the company and team. "do", "need", "offer": up to 5 short bullets each, '
         "an empty list if the text says nothing about it. Do not include emails, phones or links.\n\n"
-        f"TITLE: {job['title']}\nCOMPANY: {job['company']}\nTEXT:\n{job['text'][:8000]}")
+        f"TITLE: {job['title']}\nCOMPANY: {job['company']}\nTEXT:\n{job['text']}")
     try:
         return format_post(job, json.loads(ask_llm(prompt)))
     except Exception as e:
@@ -609,7 +589,7 @@ def handle(text):
                 f"Ключевые слова: {describe(get_keywords())}\n"
                 f"Формат работы: {get_mode()}\n"
                 f"Период: {period_name(get_period())}\n"
-                f"AI для контактов: {AI_PROVIDER if AI_ENABLED else 'нет'}")
+                f"AI-посты: {AI_PROVIDER if AI_ENABLED and AI_POSTS else 'нет'}")
 
     return HELP
 
