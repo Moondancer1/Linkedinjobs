@@ -9,7 +9,8 @@ assert extract_contacts('Apply: <a href="https://forms.gle/abc">https://forms.gl
 
 msg = format_job({"title": "Dev <C++>", "company": "A&B", "location": "Berlin", "summary": "",
                   "url": "https://www.linkedin.com/jobs/view/1/", "contacts": c})
-assert "Dev &lt;C++&gt;" in msg and "A&amp;B" in msg and 'href="https://t.me/acme_hr"' in msg
+assert "Dev &lt;C++&gt;" in msg and "A&amp;B" in msg
+assert msg.endswith("📩 <b>Apply:</b>\nhr@acme.io\n+49 30 1234 5678") and "linkedin" not in msg, msg
 print("ok")
 
 # формат работы: ремот / гибрид / офис
@@ -66,3 +67,23 @@ assert out.splitlines()[:2] == ["TELEGRAM_BOT_TOKEN=1:tok", "TELEGRAM_CHAT_ID=42
 assert out.count("TELEGRAM_BOT_TOKEN=") == 1
 assert os.path.dirname(DB_PATH) == str(HERE) or os.getenv("DB_PATH")  # база лежит рядом с main.py, а не в текущей папке
 print("env setup ok")
+
+# значения по умолчанию на чистой базе: вся Европа, ремот и/или гибрид, вакансии за неделю
+main.DB_PATH = os.path.join(tempfile.mkdtemp(), "fresh.db")
+assert main.get_keywords() == [] or os.getenv("SEARCH_KEYWORDS")  # пусто = все вакансии
+assert main.get_mode() == main.DEFAULT_MODE and main.DEFAULT_MODE in ("both", os.getenv("DEFAULT_MODE", "both"))
+assert main.get_period() == main.TIME_RANGE
+print("defaults ok")
+
+# пост от модели: структура из ответа, контакты только из вакансии, мусорный ответ → обычная карточка
+import json
+vac = {"title": "Client Engagement Specialist", "company": "Malt", "location": "Paris, France", "url": "https://x/1",
+       "text": "Hybrid working", "summary": "", "contacts": {"emails": ["talent@malt.com"]}}
+main.ask_llm = lambda prompt: json.dumps({"focus": "focus on Germany", "intro": "Malt <marketplace>", "do": ["Close projects"], "need": [], "offer": ["Stock options"]})
+post = main.ai_post(vac)
+assert post.startswith("<b>#vacancy Client Engagement Specialist at Malt, Paris (hybrid), focus on Germany</b>"), post
+assert "Malt &lt;marketplace&gt;" in post and "What you'll need" not in post and "talent@malt.com" in post
+assert "x/1" not in post and post.endswith("📩 <b>Apply:</b>\ntalent@malt.com"), post
+main.ask_llm = lambda prompt: "{}"
+assert main.ai_post(vac).startswith("<b>💼")
+print("ai post ok")

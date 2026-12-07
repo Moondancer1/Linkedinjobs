@@ -12,7 +12,7 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus
 
 import requests
 from dotenv import load_dotenv
@@ -26,17 +26,19 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 SEED_KEYWORDS = [k.strip() for k in os.getenv("SEARCH_KEYWORDS", "").split(",") if k.strip()]  # стартовый список, меняется /keywords
 LOCATION = os.getenv("LOCATION", "European Union")
 GEO_ID = os.getenv("GEO_ID", "91000002")  # geoId из ссылки LinkedIn (совпадает с 91000000 по выдаче)
-TIME_RANGE = int(os.getenv("TIME_RANGE_SECONDS", "86400"))  # вакансии за последние N секунд
+TIME_RANGE = int(os.getenv("TIME_RANGE_SECONDS", "604800"))  # вакансии за последние N секунд (по умолчанию неделя)
 MAX_PAGES = int(os.getenv("MAX_PAGES", "20"))  # 10 вакансий на страницу; LinkedIn отдаёт максимум ~1000
 DELAY_MIN = float(os.getenv("DELAY_MIN", "2"))
 DELAY_MAX = float(os.getenv("DELAY_MAX", "6"))
 INTERVAL_MIN = int(os.getenv("INTERVAL_MINUTES", "0"))  # 0 = один проход после /go, >0 = повторять каждые N минут
 HEADLESS = os.getenv("HEADLESS", "true").lower() != "false"
 DB_PATH = os.getenv("DB_PATH") or str(HERE / "seen_jobs.db")
-REMOTE_ONLY = os.getenv("REMOTE_ONLY", "false").lower() == "true"  # стартовое значение, меняется /remote
+DEFAULT_MODE = os.getenv("DEFAULT_MODE", "both")  # remote | hybrid | both | any; пока не задано /mode
+AUTOSTART = os.getenv("AUTOSTART", "true").lower() != "false"  # искать сразу после запуска, без /go
 AI_PROVIDER = os.getenv("AI_PROVIDER", "gemini").lower()  # gemini | deepseek; нужен только если регулярки ничего не нашли
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+AI_POSTS = os.getenv("AI_POSTS", "true").lower() != "false"  # с ключом модели присылать посты «#vacancy …»
 DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
 AI_ENABLED = bool(GEMINI_API_KEY if AI_PROVIDER == "gemini" else DEEPSEEK_API_KEY)
@@ -294,22 +296,59 @@ def format_job(job):
         lines.append(f"🌍 {e(job['remote_note'])}")
     if job["summary"]:
         lines += ["", e(job["summary"])]
-    c = job["contacts"]
-    if c:
-        lines.append("")
-    for mail in c.get("emails", []):
-        lines.append(f"📧 {e(mail)}")
-    for tg in c.get("telegram", []):
-        lines.append(f'✈️ <a href="https://t.me/{e(tg[1:])}">{e(tg)}</a>')
-    for phone in c.get("phones", []):
-        lines.append(f"📞 {e(phone)}")
-    if "recruiter" in c:
-        name, link = c["recruiter"]
-        lines.append(f'👤 <a href="{e(link)}">{e(name)}</a>' if link else f"👤 {e(name)}")
-    for link in c.get("links", [])[:3]:
-        lines.append(f'📝 <a href="{e(link)}">{e(urlparse(link).netloc)}</a>')
-    lines += ["", f'<a href="{e(job["url"])}">🔗 Открыть вакансию</a>']
+    lines += ["", *apply_lines(job)]
     return "\n".join(lines)[:4096]
+
+
+def apply_lines(job):
+    """Только почта и/или номер из самой вакансии, без ссылок на LinkedIn и без участия модели."""
+    c = job["contacts"]
+    return ["📩 <b>Apply:</b>", *(html.escape(v) for v in c.get("emails", []) + c.get("phones", []))]
+
+
+def format_post(job, data):
+    """Пост «#vacancy …» из пересказа модели (data) и наших полей вакансии."""
+    def clean(value, limit):
+        return html.escape(str(value or "").strip()[:limit])
+
+    fields = " ".join([job["title"], job["location"], job["text"]])
+    work = "hybrid" if HYBRID_RE.search(fields) else "remote" if REMOTE_RE.search(fields) else ""
+    city = job["location"].split(",")[0]
+    head = f"#vacancy {clean(job['title'], 150)} at {clean(job['company'], 100)}, {clean(city, 60)}"
+    head += f" ({work})" if work else ""
+    focus = clean(data.get("focus"), 60)
+    lines = [f"<b>{head}{', ' + focus if focus else ''}</b>"]
+
+    intro = clean(data.get("intro"), 600)
+    if intro:
+        lines.append(intro)
+    sections = 0
+    for key, title in (("do", "What you'll do:"), ("need", "What you'll need:"), ("offer", "What's on offer:")):
+        bullets = [clean(b, 160) for b in (data.get(key) or [])[:5]]
+        bullets = [b for b in bullets if b]
+        if bullets:
+            sections += 1
+            lines += ["", f"<b>{title}</b>", *("• " + b for b in bullets)]
+    if not intro and not sections:
+        raise ValueError("пустой ответ модели")
+    lines += ["", *apply_lines(job)]
+    return "\n".join(lines)
+
+
+def ai_post(job):
+    """Пост от модели; если она не ответила или ответила мусором, уходит обычная карточка."""
+    prompt = (
+        "Rewrite this job posting as a short post in English. Use only facts from the text, invent nothing. "
+        'Return JSON {"focus": "", "intro": "", "do": [], "need": [], "offer": []}. '
+        '"focus": a few words like "focus on Germany" if the role targets a specific market, otherwise "". '
+        '"intro": 2-3 sentences about the company and team. "do", "need", "offer": up to 5 short bullets each, '
+        "an empty list if the text says nothing about it. Do not include emails, phones or links.\n\n"
+        f"TITLE: {job['title']}\nCOMPANY: {job['company']}\nTEXT:\n{job['text'][:8000]}")
+    try:
+        return format_post(job, json.loads(ask_llm(prompt)))
+    except Exception as e:
+        log.warning("%s не сделал пост (%s), шлю обычную карточку", AI_PROVIDER, type(e).__name__)
+        return format_job(job)
 
 
 def tg(method, **payload):
@@ -385,7 +424,7 @@ def set_keywords(kws):
 def get_mode():
     with closing(db_conn()) as db:
         row = db.execute("SELECT value FROM settings WHERE key='mode'").fetchone()
-    return row[0] if row else ("remote" if REMOTE_ONLY else "any")
+    return row[0] if row else DEFAULT_MODE
 
 
 def set_mode(mode):
@@ -471,7 +510,7 @@ def run_once(db, keywords, mode, period):
                             # ponytail: помечаем как просмотренную, чтобы не открывать её снова
                             mark_seen(db, job)
                             continue
-                        if send(format_job(job)):
+                        if send(ai_post(job) if AI_ENABLED and AI_POSTS else format_job(job)):
                             sent_by_company[company] = sent_by_company.get(company, 0) + 1
                             log.info("  отправлено: %s — %s", job["title"], job["company"])
                             mark_seen(db, job)
@@ -593,6 +632,8 @@ def poll():
     """Long polling: слушает команды из чата TELEGRAM_CHAT_ID. Старые сообщения пропускает."""
     offset = skip_backlog()
     log.info("Слушаю команды. /help в чате — список")
+    if AUTOSTART:
+        reply("Бот запущен, начинаю поиск сам. " + handle("/go"))
     while True:
         try:
             resp = requests.get(f"{API}/getUpdates", params={"timeout": 25, "offset": offset}, timeout=35).json()
